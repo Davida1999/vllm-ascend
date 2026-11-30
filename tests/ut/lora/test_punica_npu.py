@@ -97,6 +97,28 @@ def test_punica_init_selects_kernel_backend(device_type, max_lora_rank, expect_t
         assert wrapper.bgmv_shrink is lora_ops.bgmv_shrink
 
 
+def test_a5_without_native_lora_uses_torch_bgmv_in_prefill() -> None:
+    from vllm.lora.ops.torch_ops import bgmv_shrink
+
+    with (
+        patch("vllm_ascend.lora.punica_npu.get_ascend_device_type", return_value=AscendDeviceType.A5),
+        patch(
+            "vllm_ascend.lora.punica_npu.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A5),
+        ),
+        patch("vllm_ascend.lora.punica_npu.enable_custom_op", return_value=True),
+        patch("vllm_ascend.lora.punica_npu.torch.ops._C_ascend", SimpleNamespace()),
+        patch("vllm_ascend.lora.punica_npu.refresh_all_lora_classes"),
+    ):
+        wrapper = PunicaWrapperNPU(
+            8, 2, torch.device("cpu"),
+            lora_config=SimpleNamespace(max_lora_rank=8, max_loras=2, fully_sharded_loras=False),
+        )
+    wrapper.is_prefill = True
+    assert wrapper.bgmv_shrink is bgmv_shrink
+    assert not wrapper._use_sgmv()
+
+
 def test_punica_init_allocates_single_lora_mask_on_310p() -> None:
     with (
         patch(

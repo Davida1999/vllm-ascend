@@ -555,6 +555,25 @@ def test_select_moe_comm_method_a5(monkeypatch, num_tokens, world_size, top_k_ex
     assert afc.select_moe_comm_method(num_tokens, vllm_config) == expected
 
 
+@pytest.mark.parametrize(
+    ("is_a5", "mode", "expected"),
+    [
+        (True, CUDAGraphMode.FULL_DECODE_ONLY, MoECommType.ALLGATHER),
+        (True, CUDAGraphMode.NONE, MoECommType.ALLTOALL),
+        (False, CUDAGraphMode.FULL_DECODE_ONLY, MoECommType.ALLTOALL),
+    ],
+)
+def test_select_moe_comm_method_for_ep_lora(monkeypatch, is_a5, mode, expected):
+    _patch_select_moe_comm_method_deps(
+        monkeypatch, device_type=AscendDeviceType.A5 if is_a5 else AscendDeviceType.A3
+    )
+    monkeypatch.setattr(afc, "is_950", lambda: is_a5)
+    config = _make_vllm_config(enable_expert_parallel=True)
+    config.lora_config = SimpleNamespace()
+    config.compilation_config.cudagraph_mode = mode
+    assert afc.select_moe_comm_method(16, config) == expected
+
+
 @pytest.mark.parametrize("draft", [False, True], ids=["target", "bf16_draft"])
 @pytest.mark.parametrize(("tokens", "expected"), [(512, MoECommType.MC2), (513, MoECommType.ALLGATHER)])
 def test_a5_kimi_k3_top_k_at_mc2_boundary(monkeypatch, draft, tokens, expected):
