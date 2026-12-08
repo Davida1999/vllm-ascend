@@ -31,6 +31,7 @@ from vllm.compilation import breakable_cudagraph
 from vllm.compilation.cuda_graph import CUDAGraphWrapper
 from vllm.config import VllmConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
+from vllm.config.lora import LoRAConfig
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.distributed.parallel_state import get_pp_group
 from vllm.distributed.utils import get_distributed_timeout_or_none
@@ -110,7 +111,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
 from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
-from vllm_ascend.lora.moe_dp import MoELoRACoordinator
+from vllm_ascend.lora.moe_dp import MoELoRACoordinator, in_idle_dp_step
 from vllm_ascend.model_executor.offloader import create_offloader
 from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
 from vllm_ascend.models.host_offload import track_host_offload_owners
@@ -382,6 +383,25 @@ class NPUModelRunner(GPUModelRunner):
             model, self.lora_manager, dp_size=vllm_config.parallel_config.data_parallel_size
         )
         return model
+
+    def maybe_dummy_run_with_lora(
+        self,
+        lora_config: LoRAConfig | None,
+        num_scheduled_tokens: np.ndarray,
+        num_sampled_tokens: np.ndarray | None,
+        remove_lora: bool = True,
+        num_active_loras: int = 0,
+        mapping_type: LoRAMappingType = LoRAMappingType.LANGUAGE,
+    ):
+        if in_idle_dp_step.get() and self._moe_lora_coordinator is not None:
+            # Dummy tokens select base. Real peer tokens still need the resident
+            # expert factors, including adapters with the same IDs as warmup.
+            return self.maybe_select_dummy_loras(
+                lora_config, num_scheduled_tokens, mapping_type, num_sampled_tokens, num_active_loras=0
+            )
+        return super().maybe_dummy_run_with_lora(
+            lora_config, num_scheduled_tokens, num_sampled_tokens, remove_lora, num_active_loras, mapping_type
+        )
 
     def _set_active_loras(
         self,

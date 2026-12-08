@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
 import msgspec
@@ -24,6 +25,19 @@ if TYPE_CHECKING:
     from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager
 
     from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
+
+
+# Only the runtime idle RPC participates in another DP rank's real forward.
+in_idle_dp_step = ContextVar("in_idle_dp_step", default=False)
+
+
+@contextmanager
+def idle_dp_step() -> Iterator[None]:
+    token = in_idle_dp_step.set(True)
+    try:
+        yield
+    finally:
+        in_idle_dp_step.reset(token)
 
 
 def lora_slots_to_ids(indices: torch.Tensor, slot_ids: torch.Tensor | None) -> torch.Tensor:

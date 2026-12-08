@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 from vllm.config import VllmConfig, get_current_vllm_config, set_current_vllm_config
 
+from vllm_ascend.lora.moe_dp import in_idle_dp_step
 from vllm_ascend.worker.worker import NPUWorker
 
 
@@ -16,6 +17,7 @@ def test_idle_dummy_batch_scopes_and_restores_config(fails):
     outer_config = VllmConfig()
 
     def dummy(num_tokens, **kwargs):
+        assert in_idle_dp_step.get()
         assert get_current_vllm_config() is config
         assert num_tokens == 2
         # The idle dummy forward keeps the EPLB record gate alive so the
@@ -40,4 +42,5 @@ def test_idle_dummy_batch_scopes_and_restores_config(fails):
                 NPUWorker.execute_dummy_batch(worker)
         else:
             NPUWorker.execute_dummy_batch(worker)
+        assert not in_idle_dp_step.get()
         assert get_current_vllm_config() is outer_config
