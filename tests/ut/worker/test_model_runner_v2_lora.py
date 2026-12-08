@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, create_autospec, patch
 
+import numpy as np
 import pytest
 import torch
 from vllm.lora.request import LoRARequest
@@ -11,6 +13,7 @@ from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager
 from vllm.v1.worker.gpu.lora_utils import LoraState
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
+from vllm_ascend.lora.moe_dp import idle_dp_step
 from vllm_ascend.worker.v2 import model_runner
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
@@ -76,3 +79,30 @@ def test_model_loading_delegates_to_upstream_before_coordinator_binding():
     load.assert_called_once_with(original_model, config, device)
     bind.assert_called_once_with(wrapped_model, runner.lora_manager, dp_size=2)
     assert runner._moe_lora_coordinator is bind.return_value
+
+
+def test_idle_dummy_keeps_peer_expert_adapter_ids_and_weights():
+    runner = object.__new__(NPUModelRunner)
+    runner._moe_lora_coordinator = Mock()
+    manager = runner.lora_manager = Mock()
+    # The two real adapter IDs overlap the two IDs used by warmup.
+    manager.get_dummy_lora_warmup_rank.return_value = 8
+    manager.dummy_lora_cache.return_value = nullcontext()
+    config = SimpleNamespace(max_loras=2, max_lora_rank=8)
+    resident = {1: "expert-a"}
+    manager.add_dummy_lora.side_effect = lambda req, rank: resident.setdefault(req.lora_int_id, "dummy")
+    manager.remove_all_adapters.side_effect = resident.clear
+    runner._set_active_loras = Mock()
+    # The paired V2 core requests max_loras even for the idle RPC.
+    with idle_dp_step(), runner.maybe_dummy_run_with_lora(config, np.array([1]), None, num_active_loras=2):
+        # A peer requests B. The worker cache reuses any entry under ID 2.
+        assert resident.setdefault(2, "expert-b") == "expert-b"
+        assert runner._set_active_loras.call_args.args[:3] == ((0,), (0,), set())
+    manager.add_dummy_lora.assert_not_called()
+    manager.remove_all_adapters.assert_not_called()
+    assert resident == {1: "expert-a", 2: "expert-b"}
+
+    # Startup/profile calls still exercise both LoRA slots and their normal cleanup.
+    with runner.maybe_dummy_run_with_lora(config, np.array([2]), None, num_active_loras=2):
+        assert manager.add_dummy_lora.call_count == 2
+    manager.remove_all_adapters.assert_called_once_with()

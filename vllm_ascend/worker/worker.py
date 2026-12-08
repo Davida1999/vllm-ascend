@@ -115,6 +115,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
+from vllm_ascend.lora.moe_dp import idle_dp_step
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
@@ -1456,7 +1457,7 @@ class NPUWorker(GPUWorker):
         self.log_memory_stats()
         num_tokens = self.model_runner.decode_query_len
         # Idle DP worker RPCs also need the current config for replay metadata.
-        with set_current_vllm_config(self.vllm_config):
+        with set_current_vllm_config(self.vllm_config), idle_dp_step():
             # Idle ranks execute peer tokens. Record their expert load and keep
             # resident adapters available by disabling warmup adapter creation.
             self.model_runner._dummy_run(
