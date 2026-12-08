@@ -1082,6 +1082,8 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         ori_win_left: int,
         ori_win_right: int,
         dspark_swa: bool,
+        *,
+        use_persistent_buffer: bool = True,
     ) -> torch.Tensor:
         """Compatibility entry for generic and drafting metadata consumers."""
         return AscendDSAAttentionMetadataBuilder._build_sas_metadata(
@@ -1097,6 +1099,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             ori_win_left=ori_win_left,
             ori_win_right=ori_win_right,
             dspark_swa=dspark_swa,
+            use_persistent_buffer=use_persistent_buffer,
         )
 
     def _build_qli_metadata(
@@ -1715,6 +1718,8 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
         ori_win_left: int,
         ori_win_right: int,
         dspark_swa: bool,
+        *,
+        use_persistent_buffer: bool = True,
     ) -> torch.Tensor:
         # DSpark widens the SWA window to include the whole draft block.
         # Metadata and execution must use the same window so split-G cores
@@ -1723,7 +1728,7 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
         key = ("sas", layer_name, ori_win_left, ori_win_right, dspark_swa)
         use_specialized_metadata = self._use_specialized_metadata()
         output_key = ("sas_output", key)
-        if use_specialized_metadata and output_key in metadata_cache:
+        if use_persistent_buffer and use_specialized_metadata and output_key in metadata_cache:
             return metadata_cache[output_key]
         sas_metadata = metadata_cache.get(key)
         if sas_metadata is None:
@@ -1772,6 +1777,11 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
                 has_cmp_kv=self.compressor_ratio > 1,
             )
             metadata_cache[key] = sas_metadata
+
+        if not use_persistent_buffer:
+            if sas_metadata.ndim != 1 or sas_metadata.dtype != torch.int32 or sas_metadata.numel() == 0:
+                raise ValueError("DSA SAS metadata must be a nonempty one-dimensional int32 tensor.")
+            return sas_metadata
 
         output = self.sas_metadata_buffer
         if use_specialized_metadata:
@@ -1895,7 +1905,7 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
         elif has_prefill:
             cu_seqlens_ori_kv = query_start_loc
 
-        def build_sas_metadata() -> torch.Tensor:
+        def build_sas_metadata(*, use_persistent_buffer: bool = True) -> torch.Tensor:
             return self._build_sas_metadata(
                 metadata_cache=metadata_cache,
                 layer_name=layer_name,
@@ -1908,6 +1918,7 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
                 ori_win_left=ori_win_left,
                 ori_win_right=ori_win_right,
                 dspark_swa=dspark_swa_indices is not None,
+                use_persistent_buffer=use_persistent_buffer,
             )
 
         if self._device_metadata_enabled:
@@ -1916,7 +1927,9 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
             )
             req.sas_metadata = self.sas_metadata_buffer
         else:
-            req.sas_metadata = build_sas_metadata()
+            req.sas_metadata = build_sas_metadata(
+                use_persistent_buffer=self.vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE,
+            )
         req.cu_cmp_seqlen_list = cu_seqlens_cmp_kv
         req.ori_win_left, req.ori_win_right = ori_win_left, ori_win_right
         req.dspark_swa_indices = dspark_swa_indices

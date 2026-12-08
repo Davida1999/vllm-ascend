@@ -33,6 +33,7 @@ from vllm_ascend.attention.dsa_v1 import (
     _WO_A_SMALL_M_LIMIT,
     QLI_METADATA_BUFFER_SIZE,
     SAS_METADATA_BUFFER_SIZE,
+    AscendDSAAttentionMetadataBuilder,
     AscendDSABackend,
     AscendDSAImpl,
     AscendDSALayerMetadata,
@@ -307,6 +308,55 @@ def test_sparse_flash_mla_metadata_capacity(cube_cores, vector_cores, expected_c
 
     get_device_properties.assert_called_once_with(device)
     assert capacity == expected_capacity
+
+
+@pytest.mark.parametrize(
+    ("graph_mode", "plan_size"),
+    [
+        (CUDAGraphMode.NONE, 1024),
+        (CUDAGraphMode.NONE, 2048),
+        (CUDAGraphMode.FULL, 1024),
+    ],
+)
+def test_sas_metadata_uses_actual_operator_output_in_synchronous_eager(graph_mode, plan_size):
+    config = _make_vllm_config()
+    config.compilation_config.cudagraph_mode = graph_mode
+    config.compilation_config.cudagraph_capture_sizes = [4]
+    config.compilation_config.max_cudagraph_capture_size = 4
+    plan = _mock_dsa_kv_plan(get_dsa_sparse_attn_metadata_op=sparse_flash_mla_metadata)
+    plan.requires_block_offset_slots = False
+    properties = SimpleNamespace(cube_core_num=32, vector_core_num=64)
+    with (
+        patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan", return_value=plan),
+        patch.object(torch.npu, "get_device_properties", return_value=properties),
+    ):
+        builder = AscendDSAAttentionMetadataBuilder(
+            kv_cache_spec=_make_kv_cache_spec(4),
+            layer_names=["model.layers.0.self_attn.attn"],
+            vllm_config=config,
+            device=torch.device("cpu"),
+        )
+
+    sas_plan = torch.arange(plan_size, dtype=torch.int32)
+    key = ("sas", "c4", config.model_config.hf_config.sliding_window - 1, 0, False)
+    builder.common_ratio_to_sas_metadata = {key: sas_plan}
+    builder.num_actual_tokens = 3
+    builder.num_prefills = 1
+    common = SimpleNamespace(num_reqs=2, causal=True)
+    req = SimpleNamespace(
+        num_actual_reqs=None,
+        query_start_loc=torch.tensor([0, 2, 3], dtype=torch.int32),
+        seq_lens=torch.tensor([8, 6], dtype=torch.int32),
+    )
+
+    builder._build_attention_query(common, req, (2, 8))
+
+    assert builder.sas_metadata_buffer.numel() == 1024
+    if graph_mode == CUDAGraphMode.NONE:
+        assert req.sas_metadata is sas_plan
+    else:
+        assert req.sas_metadata is builder._sas_variant_buffers[key]
+        torch.testing.assert_close(req.sas_metadata, sas_plan)
 
 
 def _build_draft_req_metadata(
